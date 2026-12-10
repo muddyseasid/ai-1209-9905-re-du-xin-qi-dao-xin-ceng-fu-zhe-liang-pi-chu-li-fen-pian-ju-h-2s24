@@ -1,0 +1,12 @@
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "18454:8000"
+    environment:
+      PYTHONPATH: /app/src
+      PYTHONUNBUFFERED: "1"
+      GALV_DB_PATH: /tmp/galv_knife_reduce.db
+    restart: unless-stopped
