@@ -25,11 +25,37 @@ class GalvHTTPApplication:
     ROUTES: tuple[dict[str, str], ...] = (
         {"method": "GET", "path": "/healthz", "summary": "Liveness and active policy check"},
         {"method": "GET", "path": "/routes", "summary": "List registered API endpoints"},
-        {"method": "POST", "path": "/api/v1/galvanizing/coils", "summary": "Submit strip coil gauge batch"},
+        {"method": "POST", "path": "/api/v1/galvanizing/coils", "summary": "Submit strip coil gauge batch (receipt carries adjustment decision basis)"},
         {"method": "GET", "path": "/api/v1/galvanizing/policy", "summary": "Query active air-knife policy and offsets"},
-        {"method": "GET", "path": "/api/v1/galvanizing/audit", "summary": "Inspect committed shards and WAL audit rows"},
+        {"method": "GET", "path": "/api/v1/galvanizing/audit", "summary": "Inspect effective committed shards, WAL audit rows and adjustment receipts"},
+        {"method": "GET", "path": "/api/v1/galvanizing/adjustments", "summary": "Query split-cohort adjustment decisions and receipt basis"},
+        {"method": "POST", "path": "/api/v1/galvanizing/adjust/settle", "summary": "Force canonical whole-cohort air-knife settlement/reconciliation"},
         {"method": "POST", "path": "/api/v1/galvanizing/rollback", "summary": "Roll back or publish air-knife policy version"},
-        {"method": "POST", "path": "/api/v1/galvanizing/retract", "summary": "Retract a committed late coil shard"},
+        {"method": "POST", "path": "/api/v1/galvanizing/retract", "summary": "Retract a committed late coil shard and rebuild valid-only offset"},
+    )
+
+    _SUBMIT_EXTRA_FIELDS = (
+        "group_id",
+        "expected_batch_count",
+        "is_final",
+        "timing_policy",
+        "cohort_id",
+        "batch_group_id",
+        "whole_batch_id",
+        "report_group_id",
+        "coil_group_id",
+        "group",
+        "expected_batches",
+        "total_batches",
+        "expected_shards",
+        "batch_total",
+        "total_batch_count",
+        "expected_batch_total",
+        "final",
+        "last_batch",
+        "is_last_batch",
+        "batch_complete",
+        "complete",
     )
 
     def __init__(self, coordinator: GalvanizingCoordinator) -> None:
@@ -83,7 +109,54 @@ class GalvHTTPApplication:
                     limit = max(1, min(500, int(raw_limit)))
                 except ValueError as exc:
                     raise IntakeValidationError("limit must be an integer") from exc
-                return (HTTPStatus.OK, self._coordinator.get_audit_report(limit=limit))
+                report = self._coordinator.get_audit_report(limit=limit)
+                policy_filter = query.get("policy_version", [None])[0]
+                if policy_filter is not None:
+                    try:
+                        pv = int(policy_filter)
+                    except ValueError as exc:
+                        raise IntakeValidationError("policy_version must be an integer") from exc
+                    report["audit_rows"] = [
+                        row for row in report["audit_rows"] if row["policy_version"] == pv
+                    ]
+                    report["effective_audit_rows"] = [
+                        row for row in report["effective_audit_rows"] if row["policy_version"] == pv
+                    ]
+                if query.get("scope", ["all"])[0].lower() == "effective":
+                    report["audit_rows"] = list(report["effective_audit_rows"])
+                return (HTTPStatus.OK, report)
+
+            if upper_method == "GET" and path == "/api/v1/galvanizing/adjustments":
+                group_id = query.get("group_id", [None])[0]
+                raw_limit = query.get("limit", ["50"])[0]
+                try:
+                    limit = max(1, min(500, int(raw_limit)))
+                except ValueError as exc:
+                    raise IntakeValidationError("limit must be an integer") from exc
+                return (
+                    HTTPStatus.OK,
+                    self._coordinator.get_adjustment_report(group_id=group_id, limit=limit),
+                )
+
+            if upper_method == "POST" and path in (
+                "/api/v1/galvanizing/adjust/settle",
+                "/api/v1/galvanizing/reconcile",
+                "/api/v1/galvanizing/coils/settle",
+            ):
+                payload = self._parse_json_body(body_bytes)
+                group_id = payload.get("group_id") or payload.get("cohort_id")
+                batch_id = payload.get("batch_id")
+                reason = str(payload.get("reason", "http-manual-settle"))
+                timing_policy = payload.get("timing_policy")
+                return (
+                    HTTPStatus.OK,
+                    self._coordinator.settle_cohort(
+                        group_id=str(group_id) if group_id else None,
+                        batch_id=str(batch_id) if batch_id else None,
+                        reason=reason,
+                        timing_policy=timing_policy,
+                    ),
+                )
 
             if upper_method == "POST" and path == "/api/v1/galvanizing/coils":
                 payload = self._parse_json_body(body_bytes)
@@ -100,12 +173,16 @@ class GalvHTTPApplication:
                 shard_id = str(payload.get("shard_id", "shard-0"))
                 exp_ver = payload.get("expected_version")
                 expected_version = int(exp_ver) if exp_ver is not None else None
+                submit_kwargs: dict[str, Any] = {
+                    key: payload[key] for key in self._SUBMIT_EXTRA_FIELDS if key in payload
+                }
                 result = self._coordinator.submit_coil_batch(
                     batch_id=batch_id,
                     frames=frames,
                     watermark_ms=watermark_ms,
                     shard_id=shard_id,
                     expected_version=expected_version,
+                    **submit_kwargs,
                 )
                 return (HTTPStatus.OK, result)
 

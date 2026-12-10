@@ -42,12 +42,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run five-regime parity plus concurrency, retraction, and rollback fault replay",
     )
 
+    subparsers.add_parser(
+        "drill",
+        aliases=["acceptance-drill", "verify-spec"],
+        help="Run split-parity, restart/retract, idempotency, audit-scoping and timing-basis drill",
+    )
+
     serve_parser = subparsers.add_parser(
         "serve",
         help="Start standard-library ThreadingHTTPServer for galvanizing API",
     )
     serve_parser.add_argument("--host", default="0.0.0.0", help="Bind host address")
     serve_parser.add_argument("--port", type=int, default=8000, help="Bind TCP port")
+    serve_parser.add_argument(
+        "--db",
+        default=argparse.SUPPRESS,
+        help="SQLite database path (overrides top-level --db / GALV_DB_PATH)",
+    )
 
     return parser
 
@@ -75,6 +86,11 @@ def run_cli(argv: Sequence[str] | None = None, stdout_stream: object | None = No
 
         if args.command in ("fault-replay", "fuzz"):
             result = coordinator.run_fault_replay()
+            print(json.dumps(result, ensure_ascii=False, indent=2), file=out)
+            return 0 if result.get("passed") else 1
+
+        if args.command in ("drill", "acceptance-drill", "verify-spec"):
+            result = coordinator.run_acceptance_drill()
             print(json.dumps(result, ensure_ascii=False, indent=2), file=out)
             return 0 if result.get("passed") else 1
 

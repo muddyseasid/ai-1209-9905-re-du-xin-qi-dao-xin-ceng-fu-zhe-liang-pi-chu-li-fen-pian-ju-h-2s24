@@ -7,15 +7,18 @@ import sqlite3
 import threading
 import time
 from contextlib import contextmanager
+from dataclasses import replace
 from typing import Iterator
 
 from .dto import (
+    AdjustmentReceiptRecord,
     AuditRow,
     CoilShardCommit,
     CommitOutcome,
     GalvPolicyVersion,
     OptimisticVersionConflictError,
     PolicyNotFoundError,
+    ReportGroupRecord,
 )
 
 
@@ -55,6 +58,18 @@ class GalvPolicyStore:
                 "row_id INTEGER PRIMARY KEY AUTOINCREMENT, event_type TEXT NOT NULL, "
                 "batch_id TEXT NOT NULL, policy_version INTEGER NOT NULL, "
                 "detail_json TEXT NOT NULL, created_ts_ms INTEGER NOT NULL);"
+                "CREATE TABLE IF NOT EXISTS report_groups ("
+                "group_key TEXT PRIMARY KEY, group_id TEXT NOT NULL, "
+                "policy_version INTEGER NOT NULL, expected_batch_count INTEGER NOT NULL DEFAULT 0, "
+                "is_final INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'open', "
+                "last_decision TEXT NOT NULL DEFAULT '', basis_json TEXT NOT NULL DEFAULT '{}', "
+                "created_ts_ms INTEGER NOT NULL, updated_ts_ms INTEGER NOT NULL);"
+                "CREATE TABLE IF NOT EXISTS adjustment_receipts ("
+                "receipt_id TEXT PRIMARY KEY, batch_id TEXT NOT NULL, group_key TEXT NOT NULL, "
+                "policy_version INTEGER NOT NULL, decision_json TEXT NOT NULL, "
+                "created_ts_ms INTEGER NOT NULL);"
+                "CREATE INDEX IF NOT EXISTS idx_audit_policy ON coating_audit_rows(policy_version, row_id);"
+                "CREATE INDEX IF NOT EXISTS idx_receipts_group ON adjustment_receipts(group_key);"
             )
 
     @contextmanager
@@ -137,6 +152,22 @@ class GalvPolicyStore:
             if row is None:
                 raise PolicyNotFoundError("no active galvanizing policy found")
             return self._row_to_policy(row)
+
+    def get_policy_version(self, version: int) -> GalvPolicyVersion:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM galv_policies WHERE version = ?;", (int(version),)
+            ).fetchone()
+            if row is None:
+                raise PolicyNotFoundError(f"policy version {version} not found")
+            return self._row_to_policy(row)
+
+    def get_shard(self, batch_id: str) -> CoilShardCommit | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM coil_shards WHERE batch_id = ?;", (batch_id,)
+            ).fetchone()
+            return self._row_to_shard(row) if row is not None else None
 
     def list_policies(self) -> list[GalvPolicyVersion]:
         with self._lock:
@@ -230,19 +261,256 @@ class GalvPolicyStore:
             saved = cur.execute("SELECT * FROM coil_shards WHERE batch_id = ?;", (commit.batch_id,)).fetchone()
             return CommitOutcome(True, False, current_ver, commit.batch_id, self._row_to_shard(saved))
 
-    def retract_shard(self, batch_id: str, reason: str = "late-coil-correction", ts_ms: int | None = None) -> CoilShardCommit:
-        """Mark a previously committed shard batch as retracted in WAL storage."""
+    def retract_shard(
+        self,
+        batch_id: str,
+        reason: str = "late-coil-correction",
+        ts_ms: int | None = None,
+        basis: dict[str, object] | None = None,
+    ) -> CoilShardCommit:
+        """Mark a previously committed shard batch as retracted in WAL storage.
+
+        Retraction is idempotent: repeating the same retract returns the stored row with
+        ``already_retracted=True`` and only writes an ``IDEMPOTENT_REPLAY`` audit entry,
+        so a retried withdrawal never removes the contribution twice or duplicates the
+        correction audit trail.
+        """
         now_ms = int(time.time() * 1000) if ts_ms is None else ts_ms
         with self._immediate_tx() as cur:
             row = cur.execute("SELECT * FROM coil_shards WHERE batch_id = ?;", (batch_id,)).fetchone()
             if row is None:
                 raise KeyError(f"shard batch '{batch_id}' not found")
+            was_retracted = bool(int(row["retracted"]))
+            detail: dict[str, object] = {"reason": reason, "shard_id": str(row["shard_id"])}
+            if basis:
+                detail["decision_basis"] = basis
+            if was_retracted:
+                self._append_audit(
+                    cur, "IDEMPOTENT_REPLAY", batch_id, int(row["policy_version"]),
+                    {"action": "shard-retract", "reason": reason}, now_ms,
+                )
+                saved = self._row_to_shard(
+                    cur.execute("SELECT * FROM coil_shards WHERE batch_id = ?;", (batch_id,)).fetchone()
+                )
+                return replace(saved, already_retracted=True)
+
             cur.execute("UPDATE coil_shards SET retracted = 1 WHERE batch_id = ?;", (batch_id,))
             self._append_audit(
-                cur, "SHARD_RETRACT", batch_id, int(row["policy_version"]),
-                {"reason": reason, "shard_id": str(row["shard_id"])}, now_ms,
+                cur, "SHARD_RETRACT", batch_id, int(row["policy_version"]), detail, now_ms,
             )
-            return self._row_to_shard(cur.execute("SELECT * FROM coil_shards WHERE batch_id = ?;", (batch_id,)).fetchone())
+            saved = self._row_to_shard(
+                cur.execute("SELECT * FROM coil_shards WHERE batch_id = ?;", (batch_id,)).fetchone()
+            )
+            return replace(saved, already_retracted=False)
+
+    def append_audit_event(
+        self,
+        event_type: str,
+        batch_id: str,
+        policy_version: int,
+        detail: dict[str, object],
+        ts_ms: int | None = None,
+    ) -> AuditRow:
+        """Append a standalone audit event (e.g. adjustment decision/reconciliation)."""
+        now_ms = int(time.time() * 1000) if ts_ms is None else ts_ms
+        with self._immediate_tx() as cur:
+            self._append_audit(cur, event_type, batch_id, policy_version, detail, now_ms)
+            row = cur.execute("SELECT * FROM coating_audit_rows ORDER BY row_id DESC LIMIT 1;").fetchone()
+            return AuditRow(
+                int(row["row_id"]), str(row["event_type"]), str(row["batch_id"]),
+                int(row["policy_version"]), str(row["detail_json"]), int(row["created_ts_ms"]),
+            )
+
+    def upsert_report_group(
+        self,
+        *,
+        group_key: str,
+        group_id: str,
+        policy_version: int,
+        expected_batch_count: int,
+        is_final: bool,
+        status: str,
+        last_decision: str,
+        basis: dict[str, object],
+        ts_ms: int | None = None,
+    ) -> ReportGroupRecord:
+        """Insert or update the durable split-batch cohort tracking record."""
+        now_ms = int(time.time() * 1000) if ts_ms is None else ts_ms
+        basis_json = json.dumps(basis, ensure_ascii=False, sort_keys=True)
+        with self._immediate_tx() as cur:
+            existing = cur.execute(
+                "SELECT created_ts_ms FROM report_groups WHERE group_key = ?;", (group_key,)
+            ).fetchone()
+            created_ts = int(existing["created_ts_ms"]) if existing is not None else now_ms
+            cur.execute(
+                "INSERT INTO report_groups (group_key, group_id, policy_version, expected_batch_count, "
+                "is_final, status, last_decision, basis_json, created_ts_ms, updated_ts_ms) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(group_key) DO UPDATE SET group_id=excluded.group_id, "
+                "policy_version=excluded.policy_version, "
+                "expected_batch_count=excluded.expected_batch_count, is_final=excluded.is_final, "
+                "status=excluded.status, last_decision=excluded.last_decision, "
+                "basis_json=excluded.basis_json, updated_ts_ms=excluded.updated_ts_ms;",
+                (
+                    group_key, group_id, int(policy_version), max(0, int(expected_batch_count)),
+                    1 if is_final else 0, status, last_decision, basis_json, created_ts, now_ms,
+                ),
+            )
+            row = cur.execute("SELECT * FROM report_groups WHERE group_key = ?;", (group_key,)).fetchone()
+            return self._row_to_group(row)
+
+    @staticmethod
+    def _row_to_group(row: sqlite3.Row) -> ReportGroupRecord:
+        return ReportGroupRecord(
+            group_key=str(row["group_key"]),
+            group_id=str(row["group_id"]),
+            policy_version=int(row["policy_version"]),
+            expected_batch_count=int(row["expected_batch_count"]),
+            is_final=bool(int(row["is_final"])),
+            status=str(row["status"]),
+            last_decision=str(row["last_decision"]),
+            basis_json=str(row["basis_json"]),
+            created_ts_ms=int(row["created_ts_ms"]),
+            updated_ts_ms=int(row["updated_ts_ms"]),
+        )
+
+    def get_report_group(self, group_key: str) -> ReportGroupRecord | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM report_groups WHERE group_key = ?;", (group_key,)
+            ).fetchone()
+            return self._row_to_group(row) if row is not None else None
+
+    def list_report_groups(self, policy_version: int | None = None) -> list[ReportGroupRecord]:
+        with self._lock:
+            if policy_version is None:
+                rows = self._conn.execute(
+                    "SELECT * FROM report_groups ORDER BY updated_ts_ms DESC, group_key ASC;"
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM report_groups WHERE policy_version = ? "
+                    "ORDER BY updated_ts_ms DESC, group_key ASC;",
+                    (int(policy_version),),
+                ).fetchall()
+            return [self._row_to_group(r) for r in rows]
+
+    def save_adjustment_receipt(
+        self,
+        *,
+        receipt_id: str,
+        batch_id: str,
+        group_key: str,
+        policy_version: int,
+        decision: dict[str, object],
+        ts_ms: int | None = None,
+    ) -> AdjustmentReceiptRecord:
+        """Persist the adjustment decision basis attached to a report/retract receipt."""
+        now_ms = int(time.time() * 1000) if ts_ms is None else ts_ms
+        decision_json = json.dumps(decision, ensure_ascii=False, sort_keys=True)
+        with self._immediate_tx() as cur:
+            cur.execute(
+                "INSERT INTO adjustment_receipts (receipt_id, batch_id, group_key, policy_version, "
+                "decision_json, created_ts_ms) VALUES (?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(receipt_id) DO UPDATE SET decision_json=excluded.decision_json, "
+                "created_ts_ms=excluded.created_ts_ms;",
+                (receipt_id, batch_id, group_key, int(policy_version), decision_json, now_ms),
+            )
+            row = cur.execute(
+                "SELECT * FROM adjustment_receipts WHERE receipt_id = ?;", (receipt_id,)
+            ).fetchone()
+            return self._row_to_receipt(row)
+
+    @staticmethod
+    def _row_to_receipt(row: sqlite3.Row) -> AdjustmentReceiptRecord:
+        return AdjustmentReceiptRecord(
+            receipt_id=str(row["receipt_id"]),
+            batch_id=str(row["batch_id"]),
+            group_key=str(row["group_key"]),
+            policy_version=int(row["policy_version"]),
+            decision_json=str(row["decision_json"]),
+            created_ts_ms=int(row["created_ts_ms"]),
+        )
+
+    def get_adjustment_receipt(self, receipt_id: str) -> AdjustmentReceiptRecord | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM adjustment_receipts WHERE receipt_id = ?;", (receipt_id,)
+            ).fetchone()
+            return self._row_to_receipt(row) if row is not None else None
+
+    def list_adjustment_receipts(
+        self, group_key: str | None = None, limit: int = 50
+    ) -> list[AdjustmentReceiptRecord]:
+        with self._lock:
+            lim = max(1, min(500, int(limit)))
+            if group_key is None:
+                rows = self._conn.execute(
+                    "SELECT * FROM adjustment_receipts ORDER BY rowid DESC LIMIT ?;", (lim,)
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM adjustment_receipts WHERE group_key = ? "
+                    "ORDER BY rowid DESC LIMIT ?;",
+                    (group_key, lim),
+                ).fetchall()
+            return [self._row_to_receipt(r) for r in rows]
+
+    def record_adjustment_outcome(
+        self,
+        *,
+        receipt_id: str,
+        batch_id: str,
+        group_key: str,
+        policy_version: int,
+        decision: dict[str, object],
+        audit_event: str,
+        audit_detail: dict[str, object],
+        group_meta: dict[str, object] | None = None,
+        ts_ms: int | None = None,
+    ) -> AdjustmentReceiptRecord:
+        """Atomically persist group tracking, decision receipt, and WAL audit event."""
+        now_ms = int(time.time() * 1000) if ts_ms is None else ts_ms
+        decision_json = json.dumps(decision, ensure_ascii=False, sort_keys=True)
+        with self._immediate_tx() as cur:
+            cur.execute(
+                "INSERT INTO adjustment_receipts (receipt_id, batch_id, group_key, policy_version, "
+                "decision_json, created_ts_ms) VALUES (?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(receipt_id) DO UPDATE SET decision_json=excluded.decision_json, "
+                "created_ts_ms=excluded.created_ts_ms;",
+                (receipt_id, batch_id, group_key, int(policy_version), decision_json, now_ms),
+            )
+            if group_meta is not None:
+                basis_json = json.dumps(
+                    group_meta.get("basis", {}), ensure_ascii=False, sort_keys=True
+                )
+                existing = cur.execute(
+                    "SELECT created_ts_ms FROM report_groups WHERE group_key = ?;", (group_key,)
+                ).fetchone()
+                created_ts = int(existing["created_ts_ms"]) if existing is not None else now_ms
+                cur.execute(
+                    "INSERT INTO report_groups (group_key, group_id, policy_version, "
+                    "expected_batch_count, is_final, status, last_decision, basis_json, "
+                    "created_ts_ms, updated_ts_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT(group_key) DO UPDATE SET group_id=excluded.group_id, "
+                    "policy_version=excluded.policy_version, "
+                    "expected_batch_count=excluded.expected_batch_count, is_final=excluded.is_final, "
+                    "status=excluded.status, last_decision=excluded.last_decision, "
+                    "basis_json=excluded.basis_json, updated_ts_ms=excluded.updated_ts_ms;",
+                    (
+                        group_key, str(group_meta.get("group_id", group_key)), int(policy_version),
+                        max(0, int(group_meta.get("expected_batch_count", 0) or 0)),
+                        1 if group_meta.get("is_final") else 0,
+                        str(group_meta.get("status", "open")),
+                        str(group_meta.get("last_decision", decision.get("decision", ""))),
+                        basis_json, created_ts, now_ms,
+                    ),
+                )
+            self._append_audit(cur, audit_event, batch_id, int(policy_version), audit_detail, now_ms)
+            row = cur.execute(
+                "SELECT * FROM adjustment_receipts WHERE receipt_id = ?;", (receipt_id,)
+            ).fetchone()
+            return self._row_to_receipt(row)
 
     def list_active_shards(self, policy_version: int | None = None) -> list[CoilShardCommit]:
         with self._lock:
@@ -258,11 +526,25 @@ class GalvPolicyStore:
                 ).fetchall()
             return [self._row_to_shard(r) for r in rows]
 
-    def list_audit_rows(self, limit: int = 50) -> list[AuditRow]:
+    def list_audit_rows(
+        self,
+        limit: int = 50,
+        event_type: str | None = None,
+        policy_version: int | None = None,
+    ) -> list[AuditRow]:
         with self._lock:
+            clauses: list[str] = []
+            params: list[object] = []
+            if event_type:
+                clauses.append("event_type = ?")
+                params.append(str(event_type))
+            if policy_version is not None:
+                clauses.append("policy_version = ?")
+                params.append(int(policy_version))
+            where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
             rows = self._conn.execute(
-                "SELECT * FROM coating_audit_rows ORDER BY row_id DESC LIMIT ?;",
-                (max(1, limit),),
+                f"SELECT * FROM coating_audit_rows {where} ORDER BY row_id DESC LIMIT ?;",
+                (*params, max(1, limit)),
             ).fetchall()
             return [
                 AuditRow(

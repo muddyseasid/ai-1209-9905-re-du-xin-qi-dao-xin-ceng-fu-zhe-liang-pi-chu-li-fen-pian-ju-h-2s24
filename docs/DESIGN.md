@@ -23,6 +23,8 @@ Layer 2:  airknife_shard_agg                      |
                 |                 \               |
 Layer 3:  coating_param_step       dross_anomaly_gate
                 \                         /
+Layer 3b:          adjustment_timing (时机门控/回执依据)
+                           |
 Layer 4:            coating_parity_suite
                            |
 Top:      coordinator.py -> http_api.py / cli.py
@@ -54,6 +56,15 @@ Top:      coordinator.py -> http_api.py / cli.py
 `GalvPolicyStore` 采用显式 `BEGIN IMMEDIATE` 事务序列化写入路径：
 - `commit_batch_shard` 先按 `batch_id` 查重实现幂等重放（摘要一致返回 `idempotent_replay=True`，摘要冲突抛出 `ValueError`），再校验 `expected_version == active_version` 实现乐观锁防并发错写。
 - `publish_policy` 与 `rollback_policy` 均在 `BEGIN IMMEDIATE` 内原子切换 `is_active` 并追加 `coating_audit_rows` 审计记录。
+
+### 3.4 拆批整批等价、重启对账与调机时机门控
+
+- **规范偏置而非到达顺序偏置**：协调器不再对每个到达分片做一次带衰减递归的控制步进（该做法使偏置依赖切批数与到达顺序）。每个 cohort 的权威偏置由其全部有效分片的规范合并态经一次 `CoatingParamStepper` 单提交得到，与五态对拍中的整批基线同路径，误差 `<= 1e-12`（端到端回执断言放宽到 `1e-10`）。
+- **时机门控**：`AdjustmentTimingGate` 只决定“现在是否把规范估计下发给执行器”。到齐（`expected_batch_count` 满足或 `is_final`）→ `settle`，直接采纳规范偏置；未到齐且覆盖率/样本/梯度稳定性达标 → `apply_provisional`，以覆盖率插值的阻尼增益在当前执行器偏置上做同一裁剪/衰减递归，抑制提前动作抖动；否则 `defer` 保持现偏置。每次决策的指标与原因码构成 `decision_basis`，随 HTTP 回执返回并写入 `adjustment_receipts`。
+- **撤回即重建**：撤回在 WAL 中幂等置位后，协调器从 `coil_shards` 中当前生效版本的全部未撤回行重建全局与 cohort 合并态，并对受影响 cohort 输出 `reconcile` 规范偏置；因此撤回后偏置严格等于“只报有效批次”。重复撤回直接返回首次 `receipt-retract:{batch_id}`，不重复扣减、不追加重复撤回事件。
+- **重启复原**：分片负载新增 `shard_state`（15 个补偿累加器标量与规范键），`ShardAggregateBatch.from_payload_json` 精确复原；旧版仅含快照的负载用均值/方差/计数做等价重建。`GalvanizingCoordinator` 构造与策略切换/回滚后均执行同一 `_rehydrate_scope_locked`，使进程重启与回滚后的内存态与持久化真相一致。
+- **并发串行化**：协调器级 `RLock` 覆盖“策略读取 → 管线计算 → WAL 提交 → 内存归约 → 决策落盘”，配合存储层 `BEGIN IMMEDIATE`，保证并发乱序上报下合并与决策的线性化顺序；最终规范值与顺序无关。
+- **废版隔离**：有效分片与偏置对账只取 `policy_version = is_active=1` 的未撤回行；失效版本的分片与决策在审计报告中以 `cross_version_live_shards`/`discarded_policy_versions` 分离展示，append-only 审计流水仍保留完整换版/回滚证据。
 
 ## 4. 二期演进预留挂钩
 

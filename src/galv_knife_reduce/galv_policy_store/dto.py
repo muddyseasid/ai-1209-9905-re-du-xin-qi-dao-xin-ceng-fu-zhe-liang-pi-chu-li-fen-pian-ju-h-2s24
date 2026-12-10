@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from typing import Any
 
@@ -62,6 +63,7 @@ class CoilShardCommit:
     payload_json: str
     retracted: bool = False
     committed_ts_ms: int = 0
+    already_retracted: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -74,6 +76,7 @@ class CoilShardCommit:
             "digest": self.digest,
             "retracted": self.retracted,
             "committed_ts_ms": self.committed_ts_ms,
+            "already_retracted": self.already_retracted,
         }
 
 
@@ -108,3 +111,55 @@ class CommitOutcome:
     policy_version: int
     batch_id: str
     commit: CoilShardCommit
+
+
+@dataclass(frozen=True)
+class ReportGroupRecord:
+    """Durable tracking state for one logical split-batch reporting cohort."""
+
+    group_key: str
+    group_id: str
+    policy_version: int
+    expected_batch_count: int
+    is_final: bool
+    status: str
+    last_decision: str
+    basis_json: str
+    created_ts_ms: int
+    updated_ts_ms: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "group_key": self.group_key,
+            "group_id": self.group_id,
+            "policy_version": self.policy_version,
+            "expected_batch_count": self.expected_batch_count,
+            "is_final": self.is_final,
+            "status": self.status,
+            "last_decision": self.last_decision,
+            "basis": json.loads(self.basis_json) if self.basis_json else {},
+            "created_ts_ms": self.created_ts_ms,
+            "updated_ts_ms": self.updated_ts_ms,
+        }
+
+
+@dataclass(frozen=True)
+class AdjustmentReceiptRecord:
+    """Persisted adjustment decision basis returned inside a batch/retract receipt."""
+
+    receipt_id: str
+    batch_id: str
+    group_key: str
+    policy_version: int
+    decision_json: str
+    created_ts_ms: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "receipt_id": self.receipt_id,
+            "batch_id": self.batch_id,
+            "group_key": self.group_key,
+            "policy_version": self.policy_version,
+            "decision": json.loads(self.decision_json) if self.decision_json else {},
+            "created_ts_ms": self.created_ts_ms,
+        }

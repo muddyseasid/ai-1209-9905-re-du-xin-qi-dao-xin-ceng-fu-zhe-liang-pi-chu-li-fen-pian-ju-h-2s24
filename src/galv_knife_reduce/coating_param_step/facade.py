@@ -146,6 +146,98 @@ class CoatingParamStepper:
             zone_offsets=dict(sorted(self._zone_offsets.items())),
         )
 
+    def adopt_canonical_result(
+        self,
+        policy: GalvPolicyVersion,
+        result: ParamStepResult,
+    ) -> CoatingParamState:
+        """Adopt a split-invariant canonical whole-cohort step as the issued actuator setpoint.
+
+        Used when a reporting group reaches quorum or a retraction rebuilds the valid-only
+        cohort: the authoritative bias is the single reduction over every valid shard, so
+        arrival order and split boundaries cannot leave the actuator offset drifting.
+        """
+        if policy.version != self._policy_version:
+            raise StalePolicyVersionError(
+                f"canonical adopt policy v{policy.version} mismatches accumulator v{self._policy_version}"
+            )
+        if result.policy_version != self._policy_version:
+            raise StalePolicyVersionError(
+                f"canonical result v{result.policy_version} mismatches accumulator v{self._policy_version}"
+            )
+        self._zone_offsets = dict(result.zone_offsets)
+        self._pending_count.clear()
+        self._pending_gsm_err.clear()
+        self._pending_gap_err.clear()
+        self._pending_micro_batches = 0
+        return self.snapshot()
+
+    def apply_damped_step(
+        self,
+        policy: GalvPolicyVersion,
+        batch: ShardAggregateBatch,
+        damping: float,
+    ) -> ParamStepResult:
+        """Issue one stability-damped provisional move toward the current canonical estimate.
+
+        The gradient math matches :meth:`commit_step`; only the learning-rate gain is scaled
+        by ``damping in (0, 1]`` so early moves before all late batches arrive stay smooth and
+        cannot oscillate around the whole-cohort value.
+        """
+        if batch.policy_version != self._policy_version or policy.version != self._policy_version:
+            raise StalePolicyVersionError(
+                f"damped step bound to policy v{self._policy_version}, "
+                f"received batch v{batch.policy_version} / policy v{policy.version}"
+            )
+        gain = min(1.0, max(0.0, float(damping)))
+        committed_samples = 0
+        max_abs_grad = 0.0
+        for z_idx in sorted(batch.zone_states.keys()):
+            acc = batch.zone_states[z_idx]
+            if acc.count == 0:
+                continue
+            mean_gsm_err = acc.mean_gsm - policy.target_gsm
+            mean_gap_err = acc.mean_gap_residual_mm
+            clipped_p_grad = self._clip(mean_gsm_err * 0.15, policy.grad_clip)
+            clipped_g_grad = self._clip(mean_gap_err + mean_gsm_err * 0.01, policy.grad_clip)
+            max_abs_grad = max(max_abs_grad, abs(clipped_p_grad))
+            committed_samples += acc.count
+
+            prev = self._zone_offsets.get(
+                z_idx,
+                ZoneParamOffset(
+                    zone_idx=z_idx,
+                    pressure_offset_kpa=0.0,
+                    gap_offset_mm=0.0,
+                    last_clipped_grad=0.0,
+                    step_count=0,
+                ),
+            )
+            new_p = policy.decay_factor * prev.pressure_offset_kpa + policy.step_lr * gain * clipped_p_grad
+            new_g = policy.decay_factor * prev.gap_offset_mm - (
+                policy.step_lr * 0.05 * gain * clipped_g_grad
+            )
+            self._zone_offsets[z_idx] = ZoneParamOffset(
+                zone_idx=z_idx,
+                pressure_offset_kpa=new_p,
+                gap_offset_mm=new_g,
+                last_clipped_grad=clipped_p_grad,
+                step_count=prev.step_count + 1,
+            )
+        if committed_samples > 0:
+            self._total_committed_steps += 1
+        self._pending_count.clear()
+        self._pending_gsm_err.clear()
+        self._pending_gap_err.clear()
+        self._pending_micro_batches = 0
+        return ParamStepResult(
+            policy_version=self._policy_version,
+            committed_samples=committed_samples,
+            applied_micro_batches=1 if committed_samples > 0 else 0,
+            max_abs_clipped_grad=max_abs_grad,
+            zone_offsets=dict(sorted(self._zone_offsets.items())),
+        )
+
     def snapshot(self) -> CoatingParamState:
         return CoatingParamState(
             policy_version=self._policy_version,
